@@ -10,10 +10,96 @@ use std::time::Duration;
 use tauri::{command, AppHandle};
 use tauri_plugin_shell::ShellExt;
 use tauri_plugin_store::StoreExt;
+use tokio::sync::Mutex;
 use tokio::time::sleep;
 
 const PROMPT_AUFTRAG: &str = include_str!("../../../src/prompts/PromptAuftrag.txt");
 const PROMPT_RECHNUNG: &str = include_str!("../../../src/prompts/PromptRechnung.txt");
+
+static RESOLVED_MODEL: Mutex<Option<(String, String)>> = Mutex::const_new(None);
+
+fn extract_yymm(model_name: &str) -> u32 {
+    model_name
+        .rsplit('-')
+        .next()
+        .filter(|part| part.len() == 4 && part.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn model_tier_priority(model_name: &str) -> u8 {
+    if model_name.starts_with("mistral-large") {
+        4
+    } else if model_name.starts_with("mistral-medium") {
+        3
+    } else if model_name.starts_with("mistral-small") {
+        2
+    } else if model_name.starts_with("ministral-14b") {
+        1
+    } else {
+        0
+    }
+}
+
+pub async fn resolve_non_reasoning_model(client: &reqwest::Client, api_key: &str) -> String {
+    {
+        let cache = RESOLVED_MODEL.lock().await;
+        if let Some((cached_key, cached_model)) = cache.as_ref() {
+            if cached_key == api_key {
+                return cached_model.clone();
+            }
+        }
+    }
+
+    let fallback = "mistral-large-2512".to_string();
+
+    let Ok(res) = client
+        .get("https://api.mistral.ai/v1/models")
+        .bearer_auth(api_key)
+        .send()
+        .await
+    else {
+        return fallback;
+    };
+
+    let Ok(json_res) = res.json::<Value>().await else {
+        return fallback;
+    };
+
+    let Some(models) = json_res.get("data").and_then(|d| d.as_array()) else {
+        return fallback;
+    };
+
+    let best_model = models
+        .iter()
+        .filter(|m| {
+            let caps = &m["capabilities"];
+            m["deprecation"].is_null()
+                && caps["completion_chat"].as_bool() == Some(true)
+                && caps["reasoning"].as_bool() == Some(false)
+                && caps["completion_fim"].as_bool() != Some(true)
+                && caps["audio"].as_bool() != Some(true)
+        })
+        .filter_map(|m| {
+            let name = m["billing_model_name"]
+                .as_str()
+                .or_else(|| m["id"].as_str())?;
+            let tier = model_tier_priority(name);
+            if tier == 0 {
+                return None;
+            }
+            let version = extract_yymm(name);
+            Some(((tier, version), name.to_string()))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, name)| name)
+        .unwrap_or(fallback);
+
+    let mut cache = RESOLVED_MODEL.lock().await;
+    *cache = Some((api_key.to_string(), best_model.clone()));
+
+    best_model
+}
 
 pub async fn run_sidecar(app: &AppHandle, path: &str, use_layout: bool) -> Result<String, String> {
     let mut args = vec!["-enc", "UTF-8"];
@@ -46,36 +132,63 @@ pub async fn call_llm(
     api_key: &str,
     prompt: &str,
 ) -> Result<Value, String> {
+    let model = resolve_non_reasoning_model(client, api_key).await;
     let body = json!({
-        "model": "mistral-large-latest",
+        "model": model,
         "messages": [
             { "role": "user", "content": prompt }
         ],
         "response_format": { "type": "json_object" }
     });
 
-    let res = client
-        .post("https://api.mistral.ai/v1/chat/completions")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Errore richiesta API: {}", e))?;
+    let max_retries = 3;
+    let mut last_error = String::new();
 
-    if !res.status().is_success() {
-        return Err(format!("Errore di stato API: {}", res.status()));
+    for attempt in 1..=max_retries {
+        let res = match client
+            .post("https://api.mistral.ai/v1/chat/completions")
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_error = format!("Errore richiesta API: {}", e);
+                if attempt < max_retries {
+                    sleep(Duration::from_millis(1500 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(last_error);
+            }
+        };
+
+        let status = res.status();
+        if !status.is_success() {
+            let err_text = res.text().await.unwrap_or_default();
+            last_error = format!("Errore di stato API {}: {}", status, err_text);
+
+            if (status.is_server_error() || status.as_u16() == 429) && attempt < max_retries {
+                sleep(Duration::from_millis(1500 * attempt as u64)).await;
+                continue;
+            }
+            return Err(last_error);
+        }
+
+        let json_res: Value = res
+            .json()
+            .await
+            .map_err(|e| format!("JSON Fehler: {}", e))?;
+
+        let content_str = json_res["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or("Nessun contenuto nella risposta")?;
+
+        return serde_json::from_str(content_str)
+            .map_err(|e| format!("Errore di analisi JSON: {}", e));
     }
 
-    let json_res: Value = res
-        .json()
-        .await
-        .map_err(|e| format!("JSON Fehler: {}", e))?;
-
-    let content_str = json_res["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or("Nessun contenuto nella risposta")?;
-
-    serde_json::from_str(content_str).map_err(|e| format!("Errore di analisi JSON: {}", e))
+    Err(last_error)
 }
 
 pub async fn perform_single_ocr(
