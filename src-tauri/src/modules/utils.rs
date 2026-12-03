@@ -1,5 +1,4 @@
 use chrono::NaiveDate;
-use regex::Regex;
 use serde_json::{json, Value};
 use tauri::command;
 
@@ -178,11 +177,4 @@ pub fn format_to_uppercase(v: &mut Value) {
         }
         _ => {}
     }
-}
-
-pub fn adjust_formula(formula: &str, old_row: u32, new_row: u32) -> String {
-    let pattern = format!(r"([A-Z]){}\b", old_row);
-    let re = Regex::new(&pattern).unwrap();
-    re.replace_all(formula, format!("${{1}}{}", new_row))
-        .to_string()
 }

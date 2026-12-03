@@ -1,6 +1,6 @@
 [package]
 name = "raccolta-dati"
-version = "2.1.7"
+version = "2.1.8"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -15,28 +15,28 @@ name = "raccolta_dati_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tauri-plugin-dialog = "2.7.0"
-tauri-plugin-fs = "2.5.0"
-tauri-plugin-shell = "2.3.3"
-reqwest = { version = "0.12.26", features = ["json"] }
-pdf_oxide = "0.3.0"
-base64 = "0.22.1"
-tokio = { version = "1", features = ["time"] }
-umya-spreadsheet = "2.3.3"
-chrono = "0.4"
-regex = "1"
-tauri-plugin-store = "2.4.1"
-keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
-keepawake = "0.6.0"
-zip = "7.3.0"
-tauri-plugin-updater = "2.10.1"
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-opener = "2.7.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-fs = "2.8.0"
+tauri-plugin-shell = "2.6.0"
+reqwest = { version = "0.13.5", features = ["json"] }
+pdf_oxide = "0.3.78"
+base64 = "0.23.1"
+tokio = { version = "1.54.1", features = ["time"] }
+umya-spreadsheet = "3.1.1"
+chrono = "0.4.45"
+regex = "1.13.2"
+tauri-plugin-store = "2.5.1"
+keyring = { version = "4.2.0"}
+keepawake = "0.6.1"
+zip = "9.9.0"
+tauri-plugin-updater = "2.14.1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"

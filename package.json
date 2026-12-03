@@ -1,7 +1,7 @@
 {
   "name": "raccolta-dati",
   "private": true,
-  "version": "2.1.5",
+  "version": "2.1.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,24 +10,24 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@mistralai/mistralai": "^2.2.0",
-    "@tauri-apps/api": "^2.9.0",
-    "@tauri-apps/plugin-dialog": "^2.7.0",
-    "@tauri-apps/plugin-fs": "^2.5.0",
-    "@tauri-apps/plugin-opener": "^2.5.2",
-    "@tauri-apps/plugin-shell": "^2.3.3",
-    "@tauri-apps/plugin-store": "^2.4.1",
-    "@tauri-apps/plugin-updater": "^2.10.1",
+    "@mistralai/mistralai": "4.1.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-fs": "^2.8.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
+    "@tauri-apps/plugin-shell": "^2.6.0",
+    "@tauri-apps/plugin-store": "^2.5.1",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "handsontable": "^16.1.1",
-    "lodash": "^4.17.21",
-    "pdfjs-dist": "^5.4.449",
+    "lodash": "^4.18.1",
+    "pdfjs-dist": "^6.5.438",
     "tauri-action": "github:tauri-apps/tauri-action"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2",
-    "@types/lodash": "^4.17.21",
-    "@types/node": "^25.0.7",
-    "typescript": "~5.9.3",
-    "vite": "^7.3.1"
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/lodash": "^4.17.28",
+    "@types/node": "^26.6.11",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.1"
   }
 }
