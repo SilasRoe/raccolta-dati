@@ -12,6 +12,9 @@ use tauri::command;
 use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 use zip::ZipArchive;
+use std::io::Write;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -641,8 +644,31 @@ pub async fn export_to_excel(
         json!({ "current": total_ops, "total": total_ops }),
     );
 
-    let _ = umya_spreadsheet::writer::xlsx::write(&book, path)
-        .map_err(|e| format!("Errore di memoria: {}", e))?;
+    let inserted_count = rows_to_insert.len() as u32;
+    let is_xlsm = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("xlsm"))
+        .unwrap_or(false);
+
+    if is_xlsm && backup_path.exists() {
+        let temp_xlsx_path = path.with_file_name(format!("{}.tmp.xlsx", file_name));
+        umya_spreadsheet::writer::xlsx::write(&book, &temp_xlsx_path)
+            .map_err(|e| format!("Errore di scrittura temporanea: {}", e))?;
+
+        let merge_result = merge_xlsm_preserving_extras(
+            &backup_path,
+            &temp_xlsx_path,
+            path,
+            inserted_count,
+        );
+
+        let _ = fs::remove_file(&temp_xlsx_path);
+        merge_result?;
+    } else {
+        umya_spreadsheet::writer::xlsx::write(&book, path)
+            .map_err(|e| format!("Errore di memoria: {}", e))?;
+    }
 
     if backup_path.exists() {
         if let Err(e) = fs::remove_file(&backup_path) {
@@ -650,7 +676,6 @@ pub async fn export_to_excel(
         }
     }
 
-    let inserted_count = rows_to_insert.len();
     Ok(ExportResult {
         message: format!(
             "Finito: {} aggiornati, {} nuovi inseriti.",
@@ -658,4 +683,269 @@ pub async fn export_to_excel(
         ),
         log_data,
     })
+}
+
+fn extract_xml_tag(xml: &str, tag_name: &str) -> Option<String> {
+    let open_pattern = format!("<{}", tag_name);
+    let start = xml.find(&open_pattern)?;
+    let rest = &xml[start..];
+
+    let tag_end = rest.find('>')?;
+    if rest[..tag_end].ends_with('/') {
+        return Some(rest[..=tag_end].to_string());
+    }
+
+    let close_pattern = format!("</{}>", tag_name);
+    let close_pos = rest.find(&close_pattern)?;
+    Some(rest[..close_pos + close_pattern.len()].to_string())
+}
+
+fn patch_sheet1_xml(orig_sheet: &str, umya_sheet: &str) -> String {
+    let mut extras = String::new();
+    for tag in ["legacyDrawing", "controls", "tableParts"] {
+        if !umya_sheet.contains(&format!("<{}", tag)) {
+            if let Some(fragment) = extract_xml_tag(orig_sheet, tag) {
+                extras.push_str(&fragment);
+            }
+        }
+    }
+
+    if extras.is_empty() {
+        return umya_sheet.to_string();
+    }
+
+    if let Some(pos) = umya_sheet.rfind("<extLst") {
+        let mut patched = String::with_capacity(umya_sheet.len() + extras.len());
+        patched.push_str(&umya_sheet[..pos]);
+        patched.push_str(&extras);
+        patched.push_str(&umya_sheet[pos..]);
+        patched
+    } else if let Some(pos) = umya_sheet.rfind("</worksheet>") {
+        let mut patched = String::with_capacity(umya_sheet.len() + extras.len());
+        patched.push_str(&umya_sheet[..pos]);
+        patched.push_str(&extras);
+        patched.push_str(&umya_sheet[pos..]);
+        patched
+    } else {
+        umya_sheet.to_string()
+    }
+}
+
+fn expand_range_end_row(xml: &str, inserted_rows: u32) -> String {
+    if inserted_rows == 0 {
+        return xml.to_string();
+    }
+    let Some(ref_pos) = xml.find("ref=\"") else {
+        return xml.to_string();
+    };
+    let val_start = ref_pos + 5;
+    let Some(val_end_rel) = xml[val_start..].find('"') else {
+        return xml.to_string();
+    };
+    let range = &xml[val_start..val_start + val_end_rel];
+
+    let Some(colon_pos) = range.find(':') else {
+        return xml.to_string();
+    };
+    let end_cell = &range[colon_pos + 1..];
+    let digit_idx = end_cell
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(end_cell.len());
+    let (col_part, row_part) = end_cell.split_at(digit_idx);
+
+    let Ok(old_end_row) = row_part.parse::<u32>() else {
+        return xml.to_string();
+    };
+
+    let new_range = format!(
+        "{}:{}{}",
+        &range[..colon_pos],
+        col_part,
+        old_end_row + inserted_rows
+    );
+
+    let mut out = String::with_capacity(xml.len() + 8);
+    out.push_str(&xml[..val_start]);
+    out.push_str(&new_range);
+    out.push_str(&xml[val_start + val_end_rel..]);
+    out
+}
+
+fn patch_pivot_cache_def(xml: &str, inserted_rows: u32) -> String {
+    let mut patched = if !xml.contains("refreshOnLoad=\"1\"") {
+        xml.replacen(
+            "<pivotCacheDefinition ",
+            "<pivotCacheDefinition refreshOnLoad=\"1\" ",
+            1,
+        )
+    } else {
+        xml.to_string()
+    };
+
+    if let Some(ws_pos) = patched.find("<worksheetSource ") {
+        let head = &patched[..ws_pos];
+        let tail = expand_range_end_row(&patched[ws_pos..], inserted_rows);
+        patched = format!("{}{}", head, tail);
+    }
+
+    patched
+}
+
+fn merge_xlsm_preserving_extras(
+    orig_xlsm: &std::path::Path,
+    umya_xlsx: &std::path::Path,
+    target_xlsm: &std::path::Path,
+    inserted_rows: u32,
+) -> Result<(), String> {
+    let orig_file = fs::File::open(orig_xlsm)
+        .map_err(|e| format!("Impossibile aprire il backup XLSM: {}", e))?;
+    let mut orig_zip = ZipArchive::new(orig_file)
+        .map_err(|e| format!("Archivio XLSM non valido: {}", e))?;
+
+    let umya_file = fs::File::open(umya_xlsx)
+        .map_err(|e| format!("Impossibile aprire il file temporaneo: {}", e))?;
+    let mut umya_zip = ZipArchive::new(umya_file)
+        .map_err(|e| format!("Archivio temporaneo non valido: {}", e))?;
+
+    let mut umya_entries: HashMap<String, Vec<u8>> = HashMap::new();
+    for i in 0..umya_zip.len() {
+        let mut entry = umya_zip.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_file() {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            umya_entries.insert(entry.name().to_string(), buf);
+        }
+    }
+
+    let out_file = fs::File::create(target_xlsm)
+        .map_err(|e| format!("Impossibile scrivere il file XLSM finale: {}", e))?;
+    let mut writer = ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    let has_umya_shared_strings = umya_entries.contains_key("xl/sharedStrings.xml");
+    let mut orig_had_shared_strings = false;
+
+    for i in 0..orig_zip.len() {
+        let mut entry = orig_zip.by_index(i).map_err(|e| e.to_string())?;
+        if !entry.is_file() {
+            continue;
+        }
+        let name = entry.name().to_string();
+
+        // Veraltete calcChain weglassen, damit Excel sie sauber neu aufbaut
+        if name == "xl/calcChain.xml" {
+            continue;
+        }
+
+        if name == "xl/sharedStrings.xml" {
+            orig_had_shared_strings = true;
+            if let Some(new_ss) = umya_entries.get("xl/sharedStrings.xml") {
+                writer.start_file(&name, options).map_err(|e| e.to_string())?;
+                writer.write_all(new_ss).map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+
+        if name == "xl/styles.xml" {
+            if let Some(new_styles) = umya_entries.get("xl/styles.xml") {
+                writer.start_file(&name, options).map_err(|e| e.to_string())?;
+                writer.write_all(new_styles).map_err(|e| e.to_string())?;
+                continue;
+            }
+        }
+
+        let mut raw_bytes = Vec::new();
+        entry.read_to_end(&mut raw_bytes).map_err(|e| e.to_string())?;
+
+        if name == "xl/worksheets/sheet1.xml" {
+            if let Some(umya_sheet_bytes) = umya_entries.get("xl/worksheets/sheet1.xml") {
+                let orig_str = String::from_utf8_lossy(&raw_bytes);
+                let umya_str = String::from_utf8_lossy(umya_sheet_bytes);
+                let merged_sheet = patch_sheet1_xml(&orig_str, &umya_str);
+
+                writer.start_file(&name, options).map_err(|e| e.to_string())?;
+                writer
+                    .write_all(merged_sheet.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+        }
+
+        if name.starts_with("xl/pivotCache/pivotCacheDefinition") && name.ends_with(".xml") {
+            let xml_str = String::from_utf8_lossy(&raw_bytes);
+            let patched = patch_pivot_cache_def(&xml_str, inserted_rows);
+            writer.start_file(&name, options).map_err(|e| e.to_string())?;
+            writer
+                .write_all(patched.as_bytes())
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        if name.starts_with("xl/tables/table") && name.ends_with(".xml") {
+            let xml_str = String::from_utf8_lossy(&raw_bytes);
+            let patched = expand_range_end_row(&xml_str, inserted_rows);
+            writer.start_file(&name, options).map_err(|e| e.to_string())?;
+            writer
+                .write_all(patched.as_bytes())
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        if name == "[Content_Types].xml" {
+            let mut ct_str = String::from_utf8_lossy(&raw_bytes).to_string();
+            ct_str = ct_str.replace(
+                "<Override PartName=\"/xl/calcChain.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml\"/>",
+                "",
+            );
+            if has_umya_shared_strings && !ct_str.contains("/xl/sharedStrings.xml") {
+                ct_str = ct_str.replace(
+                    "</Types>",
+                    "<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/></Types>",
+                );
+            }
+            writer.start_file(&name, options).map_err(|e| e.to_string())?;
+            writer
+                .write_all(ct_str.as_bytes())
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        if name == "xl/_rels/workbook.xml.rels" {
+            let mut rels_str = String::from_utf8_lossy(&raw_bytes).to_string();
+            if let Some(pos) = rels_str.find("calcChain.xml") {
+                if let (Some(tag_start), Some(tag_end)) =
+                    (rels_str[..pos].rfind("<Relationship"), rels_str[pos..].find("/>"))
+                {
+                    rels_str.replace_range(tag_start..pos + tag_end + 2, "");
+                }
+            }
+            if has_umya_shared_strings && !rels_str.contains("sharedStrings.xml") {
+                rels_str = rels_str.replace(
+                    "</Relationships>",
+                    "<Relationship Id=\"rId999\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>",
+                );
+            }
+            writer.start_file(&name, options).map_err(|e| e.to_string())?;
+            writer
+                .write_all(rels_str.as_bytes())
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        writer.start_file(&name, options).map_err(|e| e.to_string())?;
+        writer.write_all(&raw_bytes).map_err(|e| e.to_string())?;
+    }
+
+    if has_umya_shared_strings && !orig_had_shared_strings {
+        if let Some(new_ss) = umya_entries.get("xl/sharedStrings.xml") {
+            writer
+                .start_file("xl/sharedStrings.xml", options)
+                .map_err(|e| e.to_string())?;
+            writer.write_all(new_ss).map_err(|e| e.to_string())?;
+        }
+    }
+
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(())
 }
